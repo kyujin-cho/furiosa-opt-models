@@ -36,25 +36,62 @@ struct Span<Width>(PhantomData<Width>);
 
 impl<Width: AxisName> AxisName for Span<Width> {
     const NAME: Ident = Ident::new("Span");
-    const SIZE: usize = 16 * <Chunk<Width> as AxisName>::SIZE;
+    const SIZE: usize = group::<Width>() * <Chunk<Width> as AxisName>::SIZE;
 }
 
 type Spanned<Width> = Symbol<Span<Width>>;
 
+/// The feature slices one stored slice gathers: sixteen where the feature slices group into
+/// whole sixteens, else eight.
+const fn group<Width: AxisName>() -> usize {
+    if (Width::SIZE / <Chunk<Width> as AxisName>::SIZE).is_multiple_of(16) {
+        16
+    } else {
+        8
+    }
+}
+
+/// The feature slices of a span, each of which holds a copy of it.
+#[derive(Clone, Debug)]
+struct SpanGroup<Width>(PhantomData<Width>);
+
+impl<Width: AxisName> AxisName for SpanGroup<Width> {
+    const NAME: Ident = Ident::new("SpanGroup");
+    const SIZE: usize = group::<Width>();
+}
+
+/// The spans a cluster's slices hold.
+#[derive(Clone, Debug)]
+struct SpanSlots<Width>(PhantomData<Width>);
+
+impl<Width: AxisName> AxisName for SpanSlots<Width> {
+    const NAME: Ident = Ident::new("SpanSlots");
+    const SIZE: usize = 256 / group::<Width>();
+}
+
+/// The slices a store transfers whole, a span each.
+type StoredSlices<Width> = m![
+    Width / ({ Spanned<Width> }) # ({ Symbol<SpanSlots<Width>> }),
+    1 # ({ Symbol<SpanGroup<Width>> })
+];
+
 /// Rows in the slices a store transfers whole: each slice holds a span of every row.
-type Stored<Chips, Width, Rows> = DmTensor<
-    bf16,
-    Chips,
-    m![2],
-    m![Width / ({ Spanned<Width> }) # 16, 1 # 16],
-    m![Rows, Width % ({ Spanned<Width> })],
->;
+type Stored<Chips, Width, Rows> =
+    DmTensor<bf16, Chips, m![2], StoredSlices<Width>, m![Rows, Width % ({ Spanned<Width> })]>;
 
 impl Store {
     /// Whether the feature slices of `Width` group into whole spans of sixteen, which one stored
     /// slice gathers; else each feature slice stores its own chunk of the rows.
     const fn gathers<Width: AxisName>() -> bool {
         (Width::SIZE / <Chunk<Width> as AxisName>::SIZE).is_multiple_of(16)
+    }
+
+    /// Whether feature slices that do not group into sixteens group into eights, which a whole
+    /// envelope gathers before its store: a feature slice a piece of each row is a transfer of
+    /// many small pieces, each as long as a far larger one.
+    const fn regroups<Width: AxisName>() -> bool {
+        !Self::gathers::<Width>()
+            && (Width::SIZE / <Chunk<Width> as AxisName>::SIZE).is_multiple_of(8)
     }
 
     fn rows<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
@@ -67,7 +104,7 @@ impl Store {
                 .main
                 .begin(input.view())
                 .fetch::<m![Rows], m![Width % 16]>()
-                .switch::<m![Width / ({ Spanned<Width> }) # 16, 1 # 16], m![
+                .switch::<StoredSlices<Width>, m![
                     Rows,
                     Width % ({ Spanned<Width> }) / 16
                 ]>(SwitchConfig::Broadcast1 {
@@ -85,12 +122,12 @@ impl Store {
             .main
             .begin(input.view())
             .fetch::<m![Rows, Width % ({ Slice<Width> }) / 16], m![Width % 16]>()
-            .switch::<m![Width / ({ Spanned<Width> }) # 16, 1 # 16], m![
+            .switch::<StoredSlices<Width>, m![
                 Rows,
                 Width % ({ Slice<Width> }) / 16,
                 Width % ({ Spanned<Width> }) / ({ Slice<Width> })
             ]>(SwitchConfig::Broadcast1 {
-                slice1: 16,
+                slice1: const { group::<Width>() },
                 slice0: 1,
             })
             .collect::<m![
@@ -146,8 +183,22 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
             // The feature slices do not group into whole spans, so each stores its own chunk of
             // the live rows.
             type Slice<Width> = Symbol<Chunk<Width>>;
+            // A whole envelope gathers eights first.
+            let whole = if const { Self::regroups::<Width>() } {
+                live.rows() / Rows::SIZE
+            } else {
+                0
+            };
+            if const { Self::regroups::<Width>() } {
+                for _ in 0..whole {
+                    Self::rows(device, input)
+                        .view()
+                        .to_hbm_view(&mut device.tdma, output.view_mut());
+                }
+            }
+            for _ in 0..1 - whole {
             live.cover::<Lanes<Rows>, _>(
-                &mut (device, output),
+                &mut (&mut *device, &mut *output),
                 (
                     |(device, output)| {
                         input
@@ -188,6 +239,7 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
                     },
                 ),
             );
+            }
             return;
         }
         let rows = Self::rows(device, input);
