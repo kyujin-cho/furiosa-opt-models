@@ -51,6 +51,12 @@ type Stored<Chips, Width, Rows> = DmTensor<
 >;
 
 impl Store {
+    /// Whether the feature slices of `Width` group into whole spans of sixteen, which one stored
+    /// slice gathers; else each feature slice stores its own chunk of the rows.
+    const fn gathers<Width: AxisName>() -> bool {
+        (Width::SIZE / <Chunk<Width> as AxisName>::SIZE).is_multiple_of(16)
+    }
+
     fn rows<Width: AxisName, Rows: AxisName, Chips: M + 'static>(
         device: &mut Device,
         input: &Spread<Width, Rows, Chips>,
@@ -105,6 +111,12 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static> Op<&Spread<Width, Rows
 
     fn forward(&self, device: &mut Device, input: &Spread<Width, Rows, Chips>) -> Self::Output {
         let mut output = HbmTensor::new();
+        if const { !Self::gathers::<Width>() } {
+            input
+                .view()
+                .to_hbm_view(&mut device.tdma, output.view_mut());
+            return output;
+        }
         Self::rows(device, input)
             .view()
             .to_hbm_view(&mut device.tdma, output.view_mut());
@@ -130,6 +142,54 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
             &mut HiddenRows<Chips, Width, Rows>,
         ),
     ) {
+        if const { !Self::gathers::<Width>() } {
+            // The feature slices do not group into whole spans, so each stores its own chunk of
+            // the live rows.
+            type Slice<Width> = Symbol<Chunk<Width>>;
+            live.cover::<Lanes<Rows>, _>(
+                &mut (device, output),
+                (
+                    |(device, output)| {
+                        input
+                            .view()
+                            .to_hbm_view(&mut device.tdma, output.view_mut());
+                    },
+                    |(device, output), packet| {
+                        input
+                            .view()
+                            .tile::<
+                                Layout<Rows>::Groups,
+                                1,
+                                Layout<Rows>::Elements<m![Width % ({ Slice<Width> })]>,
+                            >(
+                                packet,
+                            )
+                            .to_hbm_view(
+                                &mut device.tdma,
+                                output.view_mut().tile::<
+                                    Layout<Rows>::Groups,
+                                    1,
+                                    Layout<Rows>::GroupMut<m![Width]>,
+                                >(packet),
+                            );
+                    },
+                    |(device, output), row| {
+                        input
+                            .view()
+                            .tile::<m![Rows], 1, m![Rows = 1 # Rows, Width % ({ Slice<Width> })]>(
+                                row,
+                            )
+                            .to_hbm_view(
+                                &mut device.tdma,
+                                output
+                                    .view_mut()
+                                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, Width]>(row),
+                            );
+                    },
+                ),
+            );
+            return;
+        }
         let rows = Self::rows(device, input);
         live.cover::<Lanes<Rows>, _>(
             &mut (device, output),

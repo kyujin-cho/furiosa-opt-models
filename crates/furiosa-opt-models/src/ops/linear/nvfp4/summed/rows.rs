@@ -52,11 +52,12 @@ use crate::ops::linear::kernel::Rounding;
 use crate::ops::normalization::{self, FeatureSlices, Spread};
 use crate::ops::pointwise::Kept;
 use crate::ops::vector::Restore;
-use crate::specialize::{PACKET, SLICES, TRF, VRF, contraction};
+use crate::specialize::{DM, PACKET, SLICES, TRF, VRF, contraction};
 use crate::tensor::form::BlockScaled;
 use crate::tensor::form::nvfp4::{self, BlockScales, Exchanged, Features, Scales, Summed, W4A16};
 use crate::tensor::memory::Memory;
 use crate::tensor::{axis::Lanes, live::Live, mapping::Rows as Layout, parallel::Chip};
+use crate::tensor::axis::Single;
 use crate::{Begin, Op};
 use core::{borrow::Borrow, marker::PhantomData};
 use furiosa_opt_std::prelude::*;
@@ -89,7 +90,18 @@ impl<I: AxisName, O: AxisName, P: Ownership> AxisName for Owned<I, O, P> {
         let parts = I::SIZE / Chunk::<I>::SIZE;
         // `owned` shares half of the outputs it is given among the seats of its parts.
         if P::HALVES_INPUTS {
-            contraction::owned(2 * O::SIZE, parts / 2, grain)
+            // A feature chunk for each part's slice, where the even share is not that: the
+            // owners then leave the slices past the feature slices idle.
+            let even = contraction::owned(2 * O::SIZE, parts / 2, grain);
+            let chunks = parts / 2 * grain;
+            if even != chunks
+                && O::SIZE.is_multiple_of(chunks)
+                && O::SIZE / chunks <= SLICES / (parts / 2)
+            {
+                chunks
+            } else {
+                even
+            }
         } else {
             contraction::owned(O::SIZE, parts, grain)
         }
@@ -149,10 +161,13 @@ impl<I: AxisName, O: AxisName, P: Ownership> AxisName for Height<I, O, P> {
     const NAME: Ident = Ident::new("Height");
     const SIZE: usize = {
         let (share, shares) = (Shared::<I, O, P>::SIZE, Shares::<I, O, P>::SIZE);
+        // A part wider than the kernel was tuned at leaves an eighth of the registers to what
+        // else a layer holds there.
+        let room = VRF;
         let mut rows = share - share % 4;
         while rows > 4
             && !(share.is_multiple_of(rows)
-                && shares * rows * Chunk::<I>::SIZE / 16 * 4 + 8 * 4 <= VRF)
+                && shares * rows * Chunk::<I>::SIZE / 16 * 4 + 8 * 4 <= room)
         {
             rows -= 4;
         }
@@ -612,7 +627,7 @@ type Staging<I, O, R, P> =
 /// them.
 type Both<H, I, R> =
     DmTensor<bf16, Chip, normalization::Cluster, Runs<H, I>, m![R, I % ({ Share<H, I, Kept> })]>;
-type Runs<H, I> = m![I / (I / 2), I % (I / 2) / ({ Share<H, I, Kept> })];
+type Runs<H, I> = m![I / (I / 2), I % (I / 2) / ({ Share<H, I, Kept> }) # 128];
 
 /// Rows in the feature slices of each cluster's half of the features: a slice's run of every row,
 /// in the cluster whose passes read that half, the runs of a part of a weight's inputs on slices
@@ -834,20 +849,25 @@ impl<I: AxisName, O: AxisName, P: Ownership, C: Borrow<InDm<I, O, P>>> Landed<I,
     where
         P::Sum: Rounding,
         A::Places: Weighs<I, O, R, P, S>,
+        for<'w> Tile<'w, I, O, P>: Weighs<I, O, R, P, S>,
     {
         let global = self.global(device);
         let mut projected = S::new();
         let (first, count) = input.groups::<Lanes<R>>();
         let rows = input.value();
-        let dense = decoded::<R>(count);
+        let dense = decoded::<I, O, P, R>(count);
+        // A weight no slice holds decoded whole decodes a tile at a time for the same counts.
+        let tiled = tiled::<I, O, P, R>(count);
         // The summed passes' last group folds its first four lanes alone when its live rows end
         // there: one group or none.
         let front = if const { Lanes::<R>::SIZE == 8 } {
-            (1 - dense) * count.min(1) * ((11 - (input.start() + input.rows() + 7) % 8) / 8)
+            (1 - dense - tiled)
+                * count.min(1)
+                * ((11 - (input.start() + input.rows() + 7) % 8) / 8)
         } else {
             0
         };
-        let whole = (1 - dense) * count - front;
+        let whole = (1 - dense - tiled) * count - front;
         let last = first + count.max(1) - 1;
         let tiles = <Tiles<I, O, P> as M>::SIZE;
         let mut staged = X::staged();
@@ -903,6 +923,81 @@ impl<I: AxisName, O: AxisName, P: Ownership, C: Borrow<InDm<I, O, P>>> Landed<I,
                         (&lanes, &global),
                         (last, tile),
                         projected.summed(),
+                    );
+                }
+            }
+        }
+        for _ in 0..tiled {
+            // Every live group switches once into a place of its own in data memory, in input
+            // order, and fills the TRF from there for each tile: a fill, not a switch, a pass, and
+            // one decode of the weight for all of them.
+            let mut every: DmTensor<
+                bf16,
+                Chip,
+                Cluster<I, O, P>,
+                Owners<I, O, P>,
+                m![{ Layout<R>::Groups }, { Lane<R> }, { Part<I> }],
+            > = DmTensor::new();
+            for group in 0..count {
+                let mut one = X::staged();
+                rows.switch(device, first + group, &mut one);
+                device
+                    .sub
+                    .begin(one.view())
+                    .fetch::<m![{ Lane<R> }, { Part<I> } / 16], m![I % 16]>()
+                    .collect::<m![{ Lane<R> }, { Part<I> } / 16], m![I % 16]>()
+                    .commit_trim::<m![I % 16]>()
+                    .commit_view(every.view_mut().tile::<Layout<R>::Groups, 1, m![
+                        { Layout<R>::Groups } = 1 #{!} ({ Layout<R>::Groups }),
+                        { Lane<R> },
+                        { Part<I> }
+                    ]>(first + group));
+            }
+            for at in 0..tiles {
+                let mut tile: DmTensor<
+                    bf16,
+                    Chip,
+                    Cluster<I, O, P>,
+                    Owners<I, O, P>,
+                    m![Single, { Elements<I, O, P> }, { Part<I> }],
+                > = DmTensor::new();
+                let place = &mut tile;
+                self.unpack(device, at, move || {
+                    place.view_mut().tile::<m![Single], 1, m![
+                        Single = 1 #{!} Single,
+                        { Elements<I, O, P> },
+                        { Part<I> }
+                    ]>(0)
+                });
+                // SAFETY: the tile and the lanes below both lie in input order and are both named
+                // in the switch's order, so each weight still meets its own input.
+                let tile: Weights<I, O, P, Tiled<I, O, P, Single>> = unsafe { tile.reshape() };
+                for group in 0..count {
+                    // SAFETY: as the tile's.
+                    let staged = unsafe {
+                        every.view().reshape::<
+                            Chip,
+                            Cluster<I, O, P>,
+                            Owners<I, O, P>,
+                            m![{ Layout<R>::Groups }, { Lane<R> }, { Switched<I, P> }],
+                        >()
+                    }
+                    .tile::<Layout<R>::Groups, 1, m![
+                        { Layout<R>::Groups } = 1 # ({ Layout<R>::Groups }),
+                        { Lane<R> },
+                        { Switched<I, P> }
+                    ]>(first + group);
+                    let lanes: Holding<I, O, R, P, One> = device
+                        .sub
+                        .begin(staged)
+                        .fetch::<m![{ Lane<R> }, { Packets<I, P> }], m![I % 16]>()
+                        .collect::<m![{ Lane<R> }, 1, { Packets<I, P> }], m![I % 16]>()
+                        .to_trf();
+                    Weighs::pass::<One>(
+                        &Tile(&tile, at),
+                        device,
+                        (&mut projected, first + group),
+                        (&lanes, &global),
                     );
                 }
             }
@@ -1500,6 +1595,66 @@ impl<I: AxisName, O: AxisName, R: AxisName, P: Ownership, S: Sums<I, O, R, P>> W
     }
 }
 
+/// One tile of a weight decoded, and which: the place the passes meet where no slice holds the
+/// weight decoded whole, each tile decoded once for every live lane group.
+struct Tile<'w, I: AxisName, O: AxisName, P: Ownership>(
+    &'w Weights<I, O, P, Tiled<I, O, P, Single>>,
+    usize,
+);
+
+/// A pass over the tile, its sums into the rows of that tile.
+impl<I: AxisName, O: AxisName, R: AxisName, P: Ownership> Weighs<I, O, R, P, Summing<I, O, R, P>>
+    for Tile<'_, I, O, P>
+where
+    P::Sum: Rounding,
+{
+    fn pass<G: Held<R>>(
+        &self,
+        device: &mut Device,
+        (sums, group): (&mut Summing<I, O, R, P>, usize),
+        (lanes, global): Meeting<'_, I, O, R, P, G>,
+    ) {
+        type Rows<I, O, P> = m![Single #{!} ({ Tiles<I, O, P> }), O % ({ Tall<I, O, P> })];
+        type ShareRows<I, O, P> = m![Single, O % ({ Tall<I, O, P> })];
+        let Self(tile, at) = *self;
+        weigh::<I, O, R, P, G, Tiled<I, O, P, Single>, ShareRows<I, O, P>, _>(
+            device,
+            (lanes, (tile, global)),
+            move || {
+                let at = sums.view_mut().tile::<Tiles<I, O, P>, 1, m![
+                    R,
+                    { Tiles<I, O, P> } = 1 #{!} ({ Tiles<I, O, P> }),
+                    O % ({ Tall<I, O, P> })
+                ]>(at);
+                // SAFETY: the tile's rows relabelled as an axis of their own: the same cells.
+                let rows = unsafe {
+                    at.reshape::<
+                        Chip,
+                        Cluster<I, O, P>,
+                        Reduced<I, O, P>,
+                        m![R, { Rows<I, O, P> }],
+                    >()
+                };
+                G::rows_mut(rows, group)
+            },
+        );
+    }
+}
+
+/// A projection that halves its inputs never decodes a tile at a time: [`tiled`] is none for it.
+impl<I: AxisName, O: AxisName, R: AxisName>
+    Weighs<I, O, R, Exchanged, (Summing<I, O, R, Exchanged>, Scattered<I, O, R>)>
+    for Tile<'_, I, O, Exchanged>
+{
+    fn pass<G: Held<R>>(
+        &self,
+        _: &mut Device,
+        _: (&mut (Summing<I, O, R, Exchanged>, Scattered<I, O, R>), usize),
+        _: Meeting<'_, I, O, R, Exchanged, G>,
+    ) {
+    }
+}
+
 /// The tiles in two places: a pass over each, its sums into the rows of those tiles.
 impl<I: AxisName, O: AxisName, R: AxisName, P: Ownership, N: AxisName>
     Weighs<I, O, R, P, Summing<I, O, R, P>> for Places<'_, I, O, P, N>
@@ -1712,7 +1867,7 @@ where
     type Output = ();
 
     fn forward(&self, device: &mut Device, (landed, live): (&'l mut Landed<I, O, P>, Live<(), R>)) {
-        for _ in 0..decoded::<R>(live.groups::<Lanes<R>>().1) {
+        for _ in 0..decoded::<I, O, P, R>(live.groups::<Lanes<R>>().1) {
             (self.weight_scale.borrow().view())
                 .to_dm_view(&mut device.tdma, landed.scales.view_mut());
         }
@@ -1843,7 +1998,7 @@ where
             &'d mut Decoded<I, O, P, N>,
         ),
     ) {
-        for _ in 0..decoded::<R>(live.groups::<Lanes<R>>().1) {
+        for _ in 0..decoded::<I, O, P, R>(live.groups::<Lanes<R>>().1) {
             landed.decode_tiles(device, 0, weights);
         }
     }
@@ -2673,7 +2828,7 @@ fn halve<H: AxisName, I: AxisName, R: AxisName>(
     type Which<I> = Symbol<Section<I>>;
     type At<I> = Symbol<Within<I>>;
     let mut spread = HalfSpread::<I, R>::new();
-    for _ in 0..decoded::<R>(kept.groups::<Lanes<R>>().1) {
+    for _ in 0..decoded::<H, I, Kept, R>(kept.groups::<Lanes<R>>().1) {
         // SAFETY: both name the same cells in the same order: an input of a half is its part's
         // index times a part's width plus its place in the part.
         let (from, into) = unsafe {
@@ -2706,7 +2861,7 @@ fn exchange<I: AxisName, O: AxisName, R: AxisName>(
     let (summed, scattered) = rows.into_value();
     let mut sums = Spread::<O, R>::new();
     let (_, count) = live.groups::<Lanes<R>>();
-    if decoded::<R>(count) > 0 {
+    if decoded::<I, O, Exchanged, R>(count) > 0 {
         let other: Scattered<I, O, R> = scattered.view().cluster_swap().to_dm(&mut device.tdma);
         // SAFETY: both clusters add the same two terms into their own copy of every row, an
         // owner's chunks on their feature slices; only the logical cluster and slice axes change.
@@ -2880,7 +3035,8 @@ pub(crate) fn swap_terms<O: AxisName, R: AxisName, C: M>(
 
 /// Whether a pair's source run takes at most two packets, bounding its ring fill to 32 steps.
 const fn paired<I: AxisName>() -> bool {
-    Source::<I>::SIZE <= 32
+    // Two groups' part of a row is whole 64-code steps, or one group's wider part takes the pass.
+    Source::<I>::SIZE <= 32 && part::<I>(16).is_multiple_of(64)
 }
 
 /// Inputs of a row in each of the fewest power-of-two parts whose `rows` rows fill at most half of
@@ -2896,7 +3052,37 @@ const fn part<I: AxisName>(rows: usize) -> usize {
 /// Whether `count` live lane groups of `R` rows meet a decoded weight: one from three groups,
 /// counted by arithmetic (a device cannot cast a comparison to a count) in a form the compiler
 /// bounds by one, so the loop over it frees what it read.
-fn decoded<R: AxisName>(count: usize) -> usize {
+fn decoded<I: AxisName, O: AxisName, P: Ownership, R: AxisName>(count: usize) -> usize {
+    // A weight whose decoded tiles take over half of a slice's data memory decodes in its passes
+    // at any count.
+    if const { <Landed<I, O, P> as Decodes>::TILES * <Landed<I, O, P> as Decodes>::TILE > DM / 2 } {
+        return 0;
+    }
+    whole::<R>(count)
+}
+
+/// Whether `count` live lane groups of `R` rows meet a weight decoded a tile at a time: from three
+/// groups, as [`decoded`] counts, where no slice holds the weight decoded whole and the clusters
+/// do not halve its inputs.
+fn tiled<I: AxisName, O: AxisName, P: Ownership, R: AxisName>(count: usize) -> usize {
+    // Rows bound for the feature slices keep the summed passes: their projection runs beside the
+    // next layer's landings, which leave no room for the staged groups and a decoded tile.
+    // Off: measured slower than the summed passes on the 31B (first token of a 30-row prompt 90 ms
+    // against 80 ms with one decode for four groups): a tile's passes pay their fixed cost once a
+    // group a tile, which outweighs the block-scale multiplies the decode saves.
+    if const {
+        false
+            && !P::HALVES_INPUTS
+            && !P::CHUNKED
+            && <Landed<I, O, P> as Decodes>::TILES * <Landed<I, O, P> as Decodes>::TILE > DM / 2
+    } {
+        return whole::<R>(count);
+    }
+    0
+}
+
+/// [`decoded`] of a weight any slice holds decoded.
+fn whole<R: AxisName>(count: usize) -> usize {
     let groups = R::SIZE / Lanes::<R>::SIZE;
     if const { R::SIZE / Lanes::<R>::SIZE >= 3 } {
         (count + groups - 3) / groups

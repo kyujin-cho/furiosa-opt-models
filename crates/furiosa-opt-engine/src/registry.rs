@@ -118,7 +118,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Gemma4AssistantForCausalLM", &[]),
     ("Gemma4DSparkModel", &[]),
     ("Gemma4ForCausalLM", &[]),
-    ("Gemma4ForConditionalGeneration", &[]),
+    (
+        "Gemma4ForConditionalGeneration",
+        &[Implementation::of::<gemma4::large::ForCausalLM>()],
+    ),
     ("Gemma4MTPModel", &[]),
     ("Gemma4UnifiedAssistantForCausalLM", &[]),
     ("GemmaForCausalLM", &[]),
@@ -479,7 +482,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
         &[
             Implementation::of::<gemma4_unified::Encoder<Hbm>>(),
             Implementation::of::<gemma4::ForCausalLM>(),
-            Implementation::of::<gemma4::ForCausalLM<gemma4::Quantized, cache::Bf16>>(),
+            // LOCAL: the BF16-cache variant is left out. Neither released compiler tried
+            // (cargo-furiosa-opt 0.9.0+g72408ceb, 0.9.0+g6c89ea66) can place a 16 MiB SRAM request
+            // of its forward ("Insufficient resources ... Sram"); PR #39 measured it with a
+            // compiler that has an allocation fallback not yet released.
         ],
     ),
     ("Glm4vForConditionalGeneration", &[]),

@@ -152,6 +152,20 @@ pub struct Landed<In: AxisName, Out: AxisName, C: Rescale = ()> {
     contract: PhantomData<C>,
 }
 
+/// A landed weight a schedule may land late: at its own passes, not ahead under the work before
+/// them.
+pub(crate) trait Deferred {
+    /// Whether a slice's data memory holds too much of the weight's codes for it to land ahead.
+    const LATE: bool;
+}
+
+/// A slice holds its even share of the codes, a byte each; over an eighth of its data memory
+/// lands late.
+impl<In: AxisName, Out: AxisName, C: Rescale> Deferred for Landed<In, Out, C> {
+    const LATE: bool =
+        In::SIZE * Out::SIZE / (2 * crate::specialize::SLICES) > crate::specialize::DM / 4;
+}
+
 /// The place a weight lands in, before it lands.
 impl<In: AxisName, Out: AxisName, C: Rescale> Default for Landed<In, Out, C> {
     fn default() -> Self {

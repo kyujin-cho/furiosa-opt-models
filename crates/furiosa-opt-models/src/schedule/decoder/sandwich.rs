@@ -44,6 +44,7 @@ use crate::ops::attention::gqa::{Attended, Keys, Pages, Queries};
 use crate::ops::attention::{Heads, SplitHeads};
 use crate::ops::index::scatter::Store;
 use crate::ops::linear::Grouped;
+use crate::ops::linear::Deferred;
 use crate::ops::linear::nvfp4::Decodes;
 use crate::ops::normalization::{self, RmsNorm, RowMajor, Spread};
 use crate::tensor::axis::{Lanes, Single};
@@ -256,7 +257,7 @@ where
         >,
     O: for<'x> Module<Begin<()>, (), &'x mut (), Output = OL>
         + for<'l, 'x> Module<&'l mut OL, (), &'x mut (), Output = ()>,
-    OL: Default,
+    OL: Default + Deferred,
     OP: Parallelism,
     Named<OUTPUT, RowParallel<O, OP>>: for<'l, 'r, 'b, 'g, 'x> Module<
             (
@@ -315,6 +316,8 @@ where
             Output = GO,
         >,
     GL: Default + Decodes,
+    KL: Default,
+    VL: Default,
     GS: Default,
     Activation: for<'r, 'x> Module<&'r GO, (), &'x mut (), Output = AO>,
     Up: for<'x> Module<Begin<()>, (), &'x mut (), Output = UL>
@@ -343,11 +346,23 @@ where
     type Home = HbmTensor<bf16, Chip, RowMajor<Hidden, R>>;
     type Front = (NB, (QL, KL, VL));
     type Begun = Self::Front;
+
+    const LATE: bool = GL::LANDED > specialize::DM / 6;
     type Landed = (OL, Live<AttendedHeads<A, R>, R>, Option<Ahead<A, GL, R>>);
     type Ahead = GL;
     type Staged = Staged<DR, Live<Self::Rows, R>>;
     type Exchanging = Self::Staged;
-    fn land(&self, _: &mut Device, _: Live<(), R>, front: Self::Begun) -> Self::Front {
+    /// A late layer's value weight lands here, once the layer before it issued its down
+    /// projection's passes.
+    fn land(&self, device: &mut Device, _: Live<(), R>, front: Self::Begun) -> Self::Front {
+        if const { GL::LANDED > specialize::DM / 6 } {
+            let Then(Sequential(Residual(_, Then(attention, _), _), _), _) = self;
+            let Positioned { projection, .. } = &attention.0.qkv;
+            let Then(value, _) = &projection.projection.value;
+            let (gain, (query, key, place)) = front;
+            drop(place);
+            return (gain, (query, key, value.forward(device, (), &mut (), Begin(()))));
+        }
         front
     }
     fn exchange(&self, _: &mut Device, staged: Self::Staged) -> Self::Exchanging {
@@ -395,6 +410,17 @@ where
             key,
             value: Then(value, _),
         } = &projection.projection;
+        // A late layer's key and value weights land at its start, under its query's passes.
+        if const { GL::LANDED > specialize::DM / 6 } {
+            return (
+                norm.forward(&mut *device, (), &mut (), Begin(())),
+                (
+                    query.forward(&mut *device, (), &mut (), Begin(())),
+                    key.forward(device, (), &mut (), Begin(())),
+                    VL::default(),
+                ),
+            );
+        }
         (
             norm.forward(&mut *device, (), &mut (), Begin(())),
             (
@@ -406,6 +432,10 @@ where
     }
 
     fn ahead(&self, device: &mut Device, tile: Live<(), R>, gate_landed: GL) -> GL {
+        // A late layer lands its gate's codes at the gate.
+        if const { GL::LANDED > specialize::DM / 6 } {
+            return gate_landed;
+        }
         let Then(Sequential(_, Residual(_, Then(mlp, _), _)), _) = self;
         let Sum(Fork((Then(gate, _), _)), _) = &mlp.0;
         let mut landed = gate.forward(&mut *device, (), &mut (), Begin(gate_landed));
@@ -436,6 +466,7 @@ where
         } = &attention.0.qkv;
         let normalized = gain.forward(&mut *device, (), &mut (), &rows);
         let input = &normalized;
+
         // The query projection keeps the rows it staged for the key and value projections: the
         // envelope in the tensor registers once the live rows are dense in it, as staging each
         // live group then costs more; else what its form stages for the live groups.
@@ -553,6 +584,50 @@ where
         let Residual(_, Then(attention, post), add) = first;
         let Sum(Fork((Then(gate, activation), up)), Then(multiply, down)) = &mlp.0;
         let (landed, heads, decoded) = &*landed;
+        // A late layer holds two of its weights at a time: each lands under the passes of the one
+        // before it, issued ahead of them.
+        if const { GL::LANDED > specialize::DM / 6 } {
+            let late;
+            let landed = if const { OL::LATE } {
+                late =
+                    (attention.0.output.0.operation).forward(&mut *device, (), &mut (), Begin(()));
+                &late
+            } else {
+                landed
+            };
+            let down = &down.0.operation;
+            // The gate's codes land under an output projection that leaves room beside it.
+            let early: Option<GL> = None;
+            let mut begun = <((NB, NB), (GS, DS))>::default();
+            let boundary = (&Landings(Gains(post, norm), gate, down), &mut begun);
+            let projected =
+                (attention.0.output).forward(&mut *device, (), &mut (), (landed, heads, boundary));
+            let ((post, norm), (mut gate_scales, mut down_scales)) = begun;
+            if projected.dense::<Lanes<R>>() {
+                gate.forward(&mut *device, (), &mut (), &mut gate_scales);
+                down.forward(&mut *device, (), &mut (), &mut down_scales);
+            }
+            let codes = match early {
+                Some(codes) => codes,
+                None => gate.forward(&mut *device, (), &mut (), Begin(())),
+            };
+            let branch = post.forward(&mut *device, (), &mut (), &projected);
+            let residual = add.forward(&mut *device, (), &mut (), (&input, &branch));
+            let normalized = norm.forward(&mut *device, (), &mut (), &residual);
+            let up_landed = up.forward(&mut *device, (), &mut (), Begin(()));
+            let gated =
+                gate.forward(&mut *device, (), &mut (), ((gate_scales, &codes), &normalized));
+            drop(codes);
+            let down_landed = down.forward(&mut *device, (), &mut (), Begin(down_scales));
+            let activated = activation.forward(&mut *device, (), &mut (), &gated);
+            let upped = up.forward(&mut *device, (), &mut (), (up_landed, &normalized));
+            let product = multiply.forward(&mut *device, (), &mut (), (&activated, &upped));
+            let begun = Begin((down_landed, product));
+            return Staged {
+                ready: down.forward(&mut *device, (), &mut (), begun),
+                attended: residual,
+            };
+        }
         let down = &down.0.operation;
         let mut begun = <((NB, NB), (GS, DS))>::default();
         let boundary = (&Landings(Gains(post, norm), gate, down), &mut begun);
@@ -734,11 +809,15 @@ struct Inside<'m, O, U>(&'m O, U);
 impl<'m, 'p, 'x, O, U, OL, D> Module<&'p mut (OL, D), (), &'x mut ()> for Inside<'m, O, U>
 where
     O: for<'s, 'y> Module<&'s mut OL, (), &'y mut (), Output = ()>,
+    OL: Deferred,
 {
     type Output = ();
 
+    /// A weight that lands late lands at the layer's end instead.
     fn forward(&self, device: &mut Device, _: (), _: &'x mut (), (landed, _): &'p mut (OL, D)) {
-        self.0.forward(device, (), &mut (), landed);
+        if const { !OL::LATE } {
+            self.0.forward(device, (), &mut (), landed);
+        }
     }
 }
 

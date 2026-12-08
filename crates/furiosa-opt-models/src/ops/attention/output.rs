@@ -6,6 +6,7 @@ use crate::ops::vector::Zip;
 use crate::specialize::contraction::{self, Routing};
 use crate::tensor::axis;
 use crate::tensor::form::BlockScaled;
+use crate::tensor::form::fp8::Token;
 use crate::tensor::form::nvfp4::{Exchanged, Held, Late, Scale, Scales};
 use crate::tensor::memory::Memory;
 use crate::tensor::{axis::Lanes, live::Live, mapping::Rows as Layout, parallel::Chip};
@@ -375,6 +376,129 @@ where
     }
 }
 
+/// The token-scaled output projection of every live row's attention through its weight as it
+/// landed: the live rows' attention moves into the feature slices of its width, each row
+/// quantizes there under a scale of its own, and its codes contract with the weight's, so no slab
+/// restores to BF16; `boundary` runs on its state once the rows' move is issued.
+impl<
+    'l,
+    'x,
+    'b,
+    's,
+    Hidden: AxisName,
+    QWidth: AxisName,
+    Rows: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    K,
+    V,
+    H,
+    G,
+>
+    Op<(
+        &'l linear::Landed<QWidth, Hidden, Token>,
+        &'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
+        Boundary<'b, 's, H, G>,
+    )> for BlockScaled<QWidth, Hidden, f8e4m3, f32, m![Hidden, 1 # 8], Token, Chip, K, V>
+where
+    H: for<'g, 'y> crate::Module<&'g mut G, (), &'y mut (), Output = ()>
+        + for<'g, 'y> crate::Module<linear::Grouped<&'g mut G>, (), &'y mut (), Output = ()>,
+{
+    type Output = Live<Spread<Hidden, Rows>, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (landed, input, (boundary, state)): (
+            &'l linear::Landed<QWidth, Hidden, Token>,
+            &'x Live<gqa::Attended<Rows, KvHeads, Groups, Head>, Rows>,
+            Boundary<'b, 's, H, G>,
+        ),
+    ) -> Self::Output {
+        type Feature<W> = Symbol<normalization::Chunk<W>>;
+        let (live, rows) = read::<QWidth, _, _, _, _>(input);
+        let mut spread: Spread<QWidth, Rows> = DmTensor::new();
+        let dense = live.dense::<Lanes<Rows>>();
+        if dense {
+            rows.clone().to_dm_view(&mut device.tdma, spread.view_mut());
+            crate::Module::forward(boundary, &mut *device, (), &mut (), &mut *state);
+        } else {
+            let (first, count) = live.groups::<Lanes<Rows>>();
+            for at in 0..count {
+                rows.clone()
+                    .tile::<Layout<Rows>::Groups, 1, m![
+                        { Layout<Rows>::Selected },
+                        QWidth % (QWidth / KvHeads)
+                    ]>(first + at)
+                    .to_dm_view(
+                        &mut device.tdma,
+                        spread.view_mut().tile::<
+                            Layout<Rows>::Groups,
+                            1,
+                            Layout<Rows>::GroupMut<m![QWidth % ({ Feature<QWidth> })]>,
+                        >(first + at),
+                    );
+            }
+            crate::Module::forward(boundary, &mut *device, (), &mut (), linear::Grouped(&mut *state));
+        }
+        let spread = live.with(spread);
+        let projected = if dense {
+            let (projected, _) = linear::kernel::Contraction::<QWidth, Hidden, f8e4m3>::token_kept(
+                &mut *device,
+                landed,
+                spread.value(),
+            );
+            projected
+        } else {
+            let tokens = spread.with(linear::kernel::Contraction::<QWidth, Hidden, f8e4m3>::tokens(
+                &mut *device,
+                &spread,
+            ));
+            linear::kernel::Contraction::<QWidth, Hidden, f8e4m3>::tokened(
+                &mut *device,
+                landed,
+                &tokens,
+            )
+        };
+        let mut output: Spread<Hidden, Rows> = DmTensor::new();
+        live.cover::<Lanes<Rows>, _>(
+            &mut (device, &mut output),
+            (
+                |(device, output)| {
+                    projected
+                        .view()
+                        .to_dm_view(&mut device.tdma, output.view_mut())
+                },
+                |(device, output), packet| {
+                    Linear::<QWidth, Hidden>::group(&projected, packet).to_dm_view(
+                        &mut device.tdma,
+                        output
+                            .view_mut()
+                            .tile::<Layout<Rows>::Groups, 1, Layout<Rows>::GroupMut<
+                                m![Hidden % ({ Feature<Hidden> })],
+                            >>(packet),
+                    );
+                },
+                |(device, output), row| {
+                    projected.view().tile::<m![Rows], 1, m![
+                        Hidden / (Hidden / ({ linear::kernel::Passes<QWidth, Hidden, f8e4m3> })),
+                        Rows = 1 # Rows,
+                        Hidden % ({ linear::kernel::Block<QWidth, Hidden, f8e4m3> }) / 4,
+                        Hidden % 4
+                    ]>(row).to_dm_view(&mut device.tdma,
+                        output.view_mut().tile::<
+                            m![Rows],
+                            1,
+                            m![Rows = 1 #{!} Rows, Hidden % ({ Feature<Hidden> })],
+                        >(row));
+                },
+            ),
+        );
+        live.with(output)
+    }
+}
+
 /// The channel-scaled output projection of every live row's attention under [`Exchanged`]: the
 /// weight lands, then the rows project through it as below.
 impl<
@@ -645,6 +769,19 @@ where
     };
     let projected = projection.forward(&mut *device, (live, rows.clone(), group, boundary));
     let mut output: Spread<Hidden, Rows> = DmTensor::new();
+    // A slice's block of outputs and a feature slice's chunk nest, or no one transfer moves the
+    // rows between them: then they pass through HBM row-major.
+    if const {
+        let block = <linear::kernel::OutputBlock<QWidth, Hidden, Matrix::Stored> as AxisName>::SIZE;
+        let chunk = <normalization::Chunk<Hidden> as AxisName>::SIZE;
+        !(block.is_multiple_of(chunk) || chunk.is_multiple_of(block))
+    } {
+        let whole: HbmTensor<bf16, Chip, m![Rows, Hidden]> = projected.to_hbm(&mut device.tdma);
+        whole
+            .view()
+            .to_dm_view(&mut device.tdma, output.view_mut());
+        return live.with(output);
+    }
     live.cover::<Lanes<Rows>, _>(
         &mut (device, &mut output),
         (

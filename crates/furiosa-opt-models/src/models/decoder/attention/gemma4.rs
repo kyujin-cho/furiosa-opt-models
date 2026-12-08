@@ -51,70 +51,111 @@ pub type ForCausalLM<P = Quantized, C = cache::E4m3, X = Hbm, R = Rows> =
 
 /// HF `Gemma4TextModel`: the embedding, the layers and the final norm, and the constants that
 /// prepare a call's attention context in each group.
-pub type Model<P = Quantized, C = cache::E4m3, X = Hbm, R = Rows> =
-    super::Model<Size<"12B">, Body<P, C, X>, RotaryEmbedding<C, X, R>, P>;
+pub type Model<P = Quantized, C = cache::E4m3, X = Hbm, R = Rows> = super::Model<
+    Size<"12B">,
+    Body<P, C, X>,
+    RotaryEmbedding<sliding::Group<C>, full::Group<C>, X, R>,
+    P,
+>;
 
 /// The embedding, the layers and the final norm: the body of the catalog binding.
 pub type Body<P = Quantized, C = cache::E4m3, X = Hbm> = Catalog<P, C, X>::Body;
 
-/// The one binding of the [`Gemma4ForCausalLM`] recipe over the published size's axes, its
-/// projections in forms `P`, both groups' caches of `C` and every leaf in memory `X`; queries and
-/// keys rotate in BF16 whatever the cache stores.
-pub type Catalog<P, C, X> = Gemma4ForCausalLM<
-    Then<Named<"embed_tokens", Table<X>>, Normalizer<X>>,
-    Qkv<sliding::Group<C>, P, X, Named<"v_proj", Values<sliding::Group<C>, P, X>>>,
-    decoder::Position<sliding::Group<C>>,
-    decoder::Attend<sliding::Group<C>, UNSCALED>,
-    Output<sliding::Group<C>, P, X>,
-    Qkv<full::Group<C>, P, X, Named<"k_proj", Keys<full::Group<C>, P, X>>>,
-    decoder::Position<full::Group<C>>,
-    decoder::Attend<full::Group<C>, UNSCALED>,
-    Output<full::Group<C>, P, X>,
-    decoder::Write<sliding::Group<C>, X>,
-    (),
-    decoder::FeedForward<P, Hidden, Intermediate, NewGelu, Parallel<1>, X>,
-    Norm<Hidden, X>,
-    add::Add,
-    Named<"layer_scalar", Scale<X>>,
-    LmHead<X>,
+/// The binding of the [`Gemma4ForCausalLM`] recipe over the 12B size's axes, its projections in
+/// forms `P`, both groups' caches of `C` and every leaf in memory `X`.
+pub type Catalog<P, C, X> = Recipe<
+    Hidden,
+    Intermediate,
+    Vocabulary,
+    Queries,
+    sliding::Group<C>,
+    full::Group<C>,
+    P,
+    X,
     SLIDING,
     FULL,
     ORDER,
 >;
 
-/// The greedy head over the vocabulary rows: the projection by the tied embedding table, whose
-/// bias lowers no row, and the first maximum of each row's scores, each capped at the config's
-/// `final_logit_softcapping`.
-pub type LmHead<X = Hbm> = Greedy<
-    Hidden,
-    Vocabulary,
-    Affine<Tied<X>, <X as Memory>::Tensor<f32, Chip, m![Vocabulary]>>,
-    Argmax<Vocabulary, Chip, <X as Memory>::Tensor<i32, Chip, m![Vocabulary]>>,
+/// The one binding of the [`Gemma4ForCausalLM`] recipe, over a published size's axes: rows of
+/// `H` features, a feed-forward of `I`, `V` vocabulary rows, `Q` query heads, its sliding layers
+/// attending in group `S` and its full ones in group `F`, each group's cache as the group names
+/// it. Its projections are in forms `P` and every leaf in memory `X`; queries and keys rotate in
+/// BF16 whatever the cache stores.
+pub type Recipe<
+    H,
+    I,
+    V,
+    Q,
+    S,
+    F,
+    P,
+    X,
+    const SLIDING: usize,
+    const FULL: usize,
+    const ORDER: &'static [Branch],
+> = Gemma4ForCausalLM<
+    Then<Named<"embed_tokens", Table<H, V, X>>, Normalizer<X>>,
+    Qkv<H, Q, S, P, X, Named<"v_proj", Values<H, S, P, X>>>,
+    decoder::Position<S>,
+    decoder::Attend<S, UNSCALED>,
+    Output<H, S, P, X>,
+    Qkv<H, Q, F, P, X, Named<"k_proj", Keys<H, F, P, X>>>,
+    decoder::Position<F>,
+    decoder::Attend<F, UNSCALED>,
+    Output<H, F, P, X>,
+    decoder::Write<S, X>,
+    (),
+    decoder::FeedForward<P, H, I, NewGelu, Parallel<1>, X>,
+    Norm<H, X>,
+    add::Add,
+    Named<"layer_scalar", Scale<X>>,
+    VocabularyHead<H, V, X>,
+    SLIDING,
+    FULL,
+    ORDER,
+>;
+
+/// The 12B size's greedy head.
+pub type LmHead<X = Hbm> = VocabularyHead<Hidden, Vocabulary, X>;
+
+/// The greedy head over the `V` vocabulary rows of `H` features: the projection by the tied
+/// embedding table, whose bias lowers no row, and the first maximum of each row's scores, each
+/// capped at the config's `final_logit_softcapping`.
+pub type VocabularyHead<H, V, X = Hbm> = Greedy<
+    H,
+    V,
+    Affine<Tied<H, V, X>, <X as Memory>::Tensor<f32, Chip, m![V]>>,
+    Argmax<V, Chip, <X as Memory>::Tensor<i32, Chip, m![V]>>,
     Softcap<<X as Memory>::Tensor<f32, Chip, m![1 # 8]>>,
 >;
 
 /// The token table.
-type Table<X> = Embedding<Vocabulary, Hidden, Chip, Weight<m![Vocabulary, Hidden], Chip, Tied<X>>>;
+type Table<H, V, X> = Embedding<V, H, Chip, Weight<m![V, H], Chip, Tied<H, V, X>>>;
 
 /// The table the embedding and the head share, by parts as the head's passes land it: each pass
 /// reads one run a slice, and a token's row is read from every part.
-type Tied<X> = <X as Memory>::Tensor<bf16, Chip, Parted<Hidden, Vocabulary>>;
+type Tied<H, V, X> = <X as Memory>::Tensor<bf16, Chip, Parted<H, V>>;
 
-/// Group `A`'s query, key and value heads: queries and keys normalized by learned gains, and the
-/// heads of value projection `V` by unit gain.
-type Qkv<A, P, X, V> = attention::NormalizedQkv<
+/// Group `A`'s query, key and value heads of the model's `Q` query heads, projected from rows of
+/// `H` features: queries and keys normalized by learned gains, and the heads of value projection
+/// `Vp` by unit gain.
+type Qkv<H, Q, A, P, X, Vp> = attention::NormalizedQkv<
     attention::Projection<
-        Named<"q_proj", Heads<<P as Forms>::Query, <A as Attention>::QueryWidth, QueryView<A>, X>>,
-        Named<"k_proj", Keys<A, P, X>>,
-        Then<V, UnitNorm<<A as Attention>::Head, X>>,
+        Named<
+            "q_proj",
+            Heads<H, <P as Forms>::Query, <A as Attention>::QueryWidth, QueryView<Q, A>, X>,
+        >,
+        Named<"k_proj", Keys<H, A, P, X>>,
+        Then<Vp, UnitNorm<<A as Attention>::Head, X>>,
     >,
     Named<"q_norm", Norm<<A as Attention>::Head, X>>,
     Named<"k_norm", Norm<<A as Attention>::Head, X>>,
 >;
 
 /// Group `A`'s query heads, each key/value head's together, as the call's rows read them.
-type QueryView<A> = <Rows as decoder::Envelope>::Queries<
-    Queries,
+type QueryView<Q, A> = <Rows as decoder::Envelope>::Queries<
+    Q,
     <A as Attention>::Heads,
     <A as Attention>::Groups,
     <A as Attention>::Head,
@@ -122,20 +163,20 @@ type QueryView<A> = <Rows as decoder::Envelope>::Queries<
 
 /// Group `A`'s key heads; a full group's values are the same projection's heads, as its
 /// checkpoint stores keys alone.
-type Keys<A, P, X> = Heads<<P as Forms>::Key, <A as Attention>::KvWidth, KvView<A>, X>;
+type Keys<H, A, P, X> = Heads<H, <P as Forms>::Key, <A as Attention>::KvWidth, KvView<A>, X>;
 
 /// Group `A`'s value heads.
-type Values<A, P, X> = Heads<<P as Forms>::Value, <A as Attention>::KvWidth, KvView<A>, X>;
+type Values<H, A, P, X> = Heads<H, <P as Forms>::Value, <A as Attention>::KvWidth, KvView<A>, X>;
 
 /// Group `A`'s key/value heads.
 type KvView<A> = decoder::HeadView<<A as Attention>::Heads, <A as Attention>::Head>;
 
-/// Heads read as `View`, projected from a row in form `F` to `Width` features, which the head
-/// split takes where the contraction leaves them.
-type Heads<F, Width, View, X> = Native<decoder::Projection<F, Hidden, Width, bf16, Chip, X>, View>;
+/// Heads read as `View`, projected from a row of `H` features in form `F` to `Width` features,
+/// which the head split takes where the contraction leaves them.
+type Heads<H, F, Width, View, X> = Native<decoder::Projection<F, H, Width, bf16, Chip, X>, View>;
 
-/// Group `A`'s attended heads projected back to rows.
-type Output<A, P, X> = Named<"o_proj", decoder::Output<P, Hidden, A, Parallel<1>, X>>;
+/// Group `A`'s attended heads projected back to rows of `H` features.
+type Output<H, A, P, X> = Named<"o_proj", decoder::Output<P, H, A, Parallel<1>, X>>;
 
 /// The norm of every Gemma 4 layer and head: `rms_norm_eps` 1e-6.
 type Norm<W, X> = <Size<"12B"> as Geometry>::Norm<W, X>;
@@ -147,11 +188,8 @@ type UnitNorm<W, X> = UnitRmsNorm<W, EPSILON, m![1], <X as Memory>::Tensor<bf16,
 type Scale<X> = multiply::Scale<<X as Memory>::Tensor<f32, Chip, Copies>>;
 
 /// The constants that prepare a call's rotations, write slots and paged history reads, one set
-/// a group, for calls of `R` rows and a cache of `C`.
-type RotaryEmbedding<C, X, R> = (
-    decoder::Paging<sliding::Group<C>, R, X>,
-    decoder::Paging<full::Group<C>, R, X>,
-);
+/// a group, sliding `S` then full `F`, for calls of `R` rows.
+type RotaryEmbedding<S, F, X, R> = (decoder::Paging<S, R, X>, decoder::Paging<F, R, X>);
 
 /// The rows a call prepares its attention context for.
 pub type Rows = axis::Rows<64>;
@@ -232,6 +270,119 @@ pub mod full {
         decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows, C>;
 }
 
+/// The 31B size's axes: wider rows and feed-forward, twice the query heads, sixteen key/value
+/// heads in its sliding layers and four in its full ones, in the 12B size's order of layer types
+/// and cache windows.
+pub mod large {
+    use super::{Recipe, RotaryEmbedding, Size, Vocabulary, VocabularyHead};
+    use crate::Branch;
+    use crate::models::decoder::{self, attention, form};
+    use crate::ops::pointwise::Kept;
+    use crate::tensor::axis;
+    use crate::tensor::cache;
+    use crate::tensor::form::nvfp4::Features;
+    use crate::tensor::memory::Hbm;
+    use furiosa_opt_std::prelude::*;
+
+    /// The rows a call runs: half the 12B size's, as the vocabulary head stages every row of a call
+    /// in the tensor registers and a row is wider.
+    pub type Rows = axis::Rows<32>;
+
+    axes![Hidden = 5376, Intermediate = 21504, Queries = 32];
+
+    /// Sliding and full attention layer counts.
+    pub const SLIDING: usize = 50;
+    pub const FULL: usize = 10;
+
+    /// Every sixth layer attends over its full history.
+    pub const ORDER: &[Branch] = &Branch::periodic::<{ SLIDING + FULL }>(6);
+
+    /// HF `Gemma4ForCausalLM` of the 31B size, as [`ForCausalLM`](super::ForCausalLM) is of the
+    /// 12B one.
+    pub type ForCausalLM<P = Quantized, C = cache::E4m3, X = Hbm, R = Rows> =
+        attention::ForCausalLM<Size<"31B">, Model<P, C, X, R>, LmHead<X>, P>;
+
+    /// HF `Gemma4TextModel` of the 31B size.
+    pub type Model<P = Quantized, C = cache::E4m3, X = Hbm, R = Rows> = attention::Model<
+        Size<"31B">,
+        Body<P, C, X>,
+        RotaryEmbedding<sliding::Group<C>, full::Group<C>, X, R>,
+        P,
+    >;
+
+    /// The embedding, the layers and the final norm: the body of the catalog binding.
+    pub type Body<P = Quantized, C = cache::E4m3, X = Hbm> = Catalog<P, C, X>::Body;
+
+    /// The binding of the recipe over the 31B size's axes.
+    pub type Catalog<P, C, X> = Recipe<
+        Hidden,
+        Intermediate,
+        Vocabulary,
+        Queries,
+        sliding::Group<C>,
+        full::Group<C>,
+        P,
+        X,
+        SLIDING,
+        FULL,
+        ORDER,
+    >;
+
+    /// The 31B size's greedy head.
+    pub type LmHead<X = Hbm> = VocabularyHead<Hidden, Vocabulary, X>;
+
+    /// BF16 attention projections and an NVFP4 feed-forward, as `nvidia/Gemma-4-31B-IT-NVFP4`
+    /// stores them: ModelOpt quantizes the feed-forward's linears alone, each with per-16 block
+    /// scales under one tensor scale, and leaves every attention projection unquantized. The
+    /// feed-forward's inputs stay BF16.
+    pub type Quantized = decoder::Projections<
+        form::TokenScaled,
+        form::TokenScaled,
+        form::TokenScaled,
+        form::TokenScaled,
+        form::Nvfp4Summed<Kept>,
+        form::Nvfp4Summed<Kept>,
+        form::Nvfp4Summed<Features>,
+    >;
+
+    /// Sliding attention geometry: 256-wide heads and two cache windows.
+    pub mod sliding {
+        use crate::models::decoder;
+        use furiosa_opt_std::prelude::*;
+
+        axes![
+            Head = 256,
+            Heads = 16,
+            Groups = 2,
+            QueryWidth = 8192,
+            KvWidth = 4096,
+            Windows = 2
+        ];
+
+        pub type Group<C = bf16> =
+            decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Head, Windows, C>;
+    }
+
+    /// Full attention geometry: 512-wide heads, 128 rotated coordinates and 512 cache windows.
+    pub mod full {
+        use crate::models::decoder;
+        use furiosa_opt_std::prelude::*;
+
+        axes![
+            Head = 512,
+            Heads = 4,
+            Groups = 8,
+            QueryWidth = 16384,
+            KvWidth = 2048,
+            Rotated = 128,
+            Windows = 512
+        ];
+
+        pub type Group<C = bf16> =
+            decoder::Group<Heads, Head, Groups, QueryWidth, KvWidth, Rotated, Windows, C>;
+    }
+}
+
 impl<C: decoder::Cache> LayerType for sliding::Group<C> {
     const NAME: Option<&'static str> = Some(LAYER_TYPES[0]);
     const WINDOW: Option<&'static str> = Some("sliding_window");
@@ -241,6 +392,45 @@ impl<C: decoder::Cache> LayerType for full::Group<C> {
     const NAME: Option<&'static str> = Some(LAYER_TYPES[1]);
 }
 
+impl<C: decoder::Cache> LayerType for large::sliding::Group<C> {
+    const NAME: Option<&'static str> = Some(LAYER_TYPES[0]);
+    const WINDOW: Option<&'static str> = Some("sliding_window");
+}
+
+impl<C: decoder::Cache> LayerType for large::full::Group<C> {
+    const NAME: Option<&'static str> = Some(LAYER_TYPES[1]);
+}
+
+/// What a published size compiles of a checkpoint's text configuration, beside its
+/// [`Geometry`]: its query heads, its two attention groups and its order of layer types.
+pub trait Published: Geometry {
+    /// `num_attention_heads`.
+    type Queries: AxisName;
+    /// The sliding attention layers' group.
+    type Sliding: Attention;
+    /// The full attention layers' group.
+    type Full: Attention;
+
+    /// Each layer's type, in layer order.
+    const ORDER: &'static [Branch];
+}
+
+impl Published for Size<"12B"> {
+    type Queries = Queries;
+    type Sliding = sliding::Group;
+    type Full = full::Group;
+
+    const ORDER: &'static [Branch] = ORDER;
+}
+
+impl Published for Size<"31B"> {
+    type Queries = large::Queries;
+    type Sliding = large::sliding::Group;
+    type Full = large::full::Group;
+
+    const ORDER: &'static [Branch] = large::ORDER;
+}
+
 // Each group's widths are its heads' products, and both groups hold the model's query heads.
 const _: () = assert!(
     <sliding::Group as Attention>::CONSISTENT
@@ -248,6 +438,13 @@ const _: () = assert!(
         && sliding::Heads::SIZE * sliding::Groups::SIZE == Queries::SIZE
         && full::Heads::SIZE * full::Groups::SIZE == Queries::SIZE
         && ORDER.len() == SLIDING + FULL
+);
+const _: () = assert!(
+    <large::sliding::Group as Attention>::CONSISTENT
+        && <large::full::Group as Attention>::CONSISTENT
+        && large::sliding::Heads::SIZE * large::sliding::Groups::SIZE == large::Queries::SIZE
+        && large::full::Heads::SIZE * large::full::Groups::SIZE == large::Queries::SIZE
+        && large::ORDER.len() == large::SLIDING + large::FULL
 );
 
 impl Geometry for Size<"12B"> {
@@ -276,6 +473,31 @@ impl Family for Size<"12B"> {
         "model.embed_vision",
         "model.embed_audio",
     ];
+}
+
+/// The 31B size: the 12B size's norms, tied head and layer period at its own axes.
+impl Geometry for Size<"31B"> {
+    type Hidden = large::Hidden;
+    type Intermediate = large::Intermediate;
+    type Vocabulary = Vocabulary;
+    type Layers<L> = [L; Self::LAYERS];
+    type Norm<W: AxisName, X: Memory> =
+        RmsNorm<W, EPSILON, m![1], Weight<m![W], m![1], <X as Memory>::Tensor<bf16, m![1], m![W]>>>;
+
+    const SIZE: &'static str = "31B";
+    const FAMILY: &'static str = "gemma4";
+    const LAYERS: usize = large::SLIDING + large::FULL;
+    const EPSILON: usize = EPSILON;
+    const TIED_EMBEDDINGS: bool = true;
+}
+
+/// The 31B checkpoint keeps the text model beside its vision tower and the media embedder.
+impl Family for Size<"31B"> {
+    type Hf = Hf<Self>;
+
+    const MODEL: &'static str = "model.language_model";
+    const CONFIG: &'static str = "text_config";
+    const IGNORE: &'static [&'static str] = &["model.vision_tower", "model.embed_vision"];
 }
 
 /// Every embedded row's multiplier: the BF16 rounding of `sqrt(hidden_size)`, which Transformers'
@@ -324,19 +546,21 @@ where
     }
 }
 
-/// A Gemma 4 checkpoint's text configuration.
+/// A Gemma 4 checkpoint's text configuration, as the published size `S` reads it.
 #[derive(Deserialize)]
-pub struct Hf {
+#[serde(bound = "")]
+pub struct Hf<S: Published = Size<"12B">> {
     #[serde(flatten, deserialize_with = "config::text")]
-    text: Language<Text>,
+    text: Language<Text<S>>,
 }
 
-/// The fields only Gemma 4's text configuration has, at the sizes the published size compiles.
+/// The fields only Gemma 4's text configuration has, at the sizes the published size `S` compiles.
 #[derive(Deserialize)]
-struct Text {
-    hidden_size: config::Size<Hidden>,
-    intermediate_size: config::Size<Intermediate>,
-    num_attention_heads: config::Size<Queries>,
+#[serde(bound = "")]
+struct Text<S: Published> {
+    hidden_size: config::Size<S::Hidden>,
+    intermediate_size: config::Size<S::Intermediate>,
+    num_attention_heads: config::Size<S::Queries>,
     vocab_size: usize,
     hidden_activation: Literal<"gelu_pytorch_tanh">,
     attention_bias: Disabled,
@@ -353,13 +577,29 @@ struct Text {
     spectra: Spectra,
 }
 
-/// A config is of the 12B size when it declares its geometry, layer order and head constants, a
-/// rotary spectrum each group binds, at most its vocabulary rows and a sliding window within the
-/// compiled cache windows. A longer declared context is served up to the compiled one.
 impl TryFrom<Hf> for Size<"12B"> {
     type Error = io::Error;
 
-    fn try_from(Hf { text }: Hf) -> io::Result<Self> {
+    fn try_from(hf: Hf) -> io::Result<Self> {
+        hf.published().map(|()| Self)
+    }
+}
+
+impl TryFrom<Hf<Self>> for Size<"31B"> {
+    type Error = io::Error;
+
+    fn try_from(hf: Hf<Self>) -> io::Result<Self> {
+        hf.published().map(|()| Self)
+    }
+}
+
+impl<S: Published> Hf<S> {
+    /// A config is of the published size `S` when it declares its geometry, layer order and head
+    /// constants, a rotary spectrum each group binds, at most its vocabulary rows and a sliding
+    /// window within the compiled cache windows. A longer declared context is served up to the
+    /// compiled one.
+    fn published(self) -> io::Result<()> {
+        let Self { text } = self;
         let geometry = &text.geometry;
         let Text {
             hidden_activation: Literal,
@@ -376,39 +616,47 @@ impl TryFrom<Hf> for Size<"12B"> {
             final_logit_softcapping: Positive { .. },
             ..
         } = text.extra;
-        vocabulary::<Vocabulary>(text.extra.vocab_size)?;
+        vocabulary::<S::Vocabulary>(text.extra.vocab_size)?;
         let [sliding, full] = LAYER_TYPES;
         let (own, global) = (text.group(sliding), text.group(full));
         for (field, found, expected) in [
             (
                 "num_hidden_layers",
                 geometry.num_hidden_layers.get(),
-                ORDER.len(),
+                S::ORDER.len(),
             ),
             (
                 "num_key_value_heads",
                 own.num_key_value_heads,
-                sliding::Heads::SIZE,
+                <S::Sliding as Attention>::Heads::SIZE,
             ),
-            ("head_dim", own.head_dim, sliding::Head::SIZE),
+            (
+                "head_dim",
+                own.head_dim,
+                <S::Sliding as Attention>::Head::SIZE,
+            ),
             (
                 "num_global_key_value_heads",
                 global.num_key_value_heads,
-                full::Heads::SIZE,
+                <S::Full as Attention>::Heads::SIZE,
             ),
-            ("global_head_dim", global.head_dim, full::Head::SIZE),
+            (
+                "global_head_dim",
+                global.head_dim,
+                <S::Full as Attention>::Head::SIZE,
+            ),
         ] {
             compiled(field, found, expected)?;
         }
         compiled("rms_norm_eps", geometry.rms_norm_eps, Some(1e-6))?;
-        let order: Vec<String> = ORDER
+        let order: Vec<String> = S::ORDER
             .iter()
             .map(|branch| LAYER_TYPES[*branch as usize].to_owned())
             .collect();
         compiled("layer_types", text.layer_types(), order.as_slice())?;
         let window = text.extra.sliding_window.get();
         // The windows are a ring: an unaligned start wraps its newest keys into the first one.
-        let maximum = sliding::Windows::SIZE * Cache::SIZE;
+        let maximum = <S::Sliding as Attention>::Windows::SIZE * Cache::SIZE;
         if window > maximum {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -421,11 +669,15 @@ impl TryFrom<Hf> for Size<"12B"> {
             }
         };
         let spectra = &text.extra.spectra;
-        <sliding::Group as Attention>::Rotated::spectrum::<sliding::Head>(spectra.of(sliding)?)
-            .map_err(within(sliding))?;
-        <full::Group as Attention>::Rotated::spectrum::<full::Head>(spectra.of(full)?)
-            .map_err(within(full))?;
-        Ok(Self)
+        <S::Sliding as Attention>::Rotated::spectrum::<<S::Sliding as Attention>::Head>(
+            spectra.of(sliding)?,
+        )
+        .map_err(within(sliding))?;
+        <S::Full as Attention>::Rotated::spectrum::<<S::Full as Attention>::Head>(
+            spectra.of(full)?,
+        )
+        .map_err(within(full))?;
+        Ok(())
     }
 }
 
@@ -908,6 +1160,83 @@ pub(in crate::models) mod tests {
             refusal(&document),
             Some((io::ErrorKind::Unsupported, reason))
         );
+    }
+
+    /// The 31B checkpoint's text configuration, as `nvidia/Gemma-4-31B-IT-NVFP4` writes it.
+    fn large_document() -> Value {
+        json!({
+            "attention_bias": false, "attention_dropout": 0.0, "attention_k_eq_v": true,
+            "bos_token_id": 2, "dtype": "bfloat16", "enable_moe_block": false, "eos_token_id": 1,
+            "expert_intermediate_size": null, "final_logit_softcapping": 30.0,
+            "global_head_dim": 512, "head_dim": 256, "hidden_activation": "gelu_pytorch_tanh",
+            "hidden_size": 5376, "hidden_size_per_layer_input": 0, "initializer_range": 0.02,
+            "intermediate_size": 21504,
+            "layer_types": large::ORDER
+                .iter()
+                .map(|branch| LAYER_TYPES[*branch as usize])
+                .collect::<Vec<_>>(),
+            "max_position_embeddings": 262144, "model_type": "gemma4_text",
+            "num_attention_heads": 32, "num_experts": null, "num_global_key_value_heads": 4,
+            "num_hidden_layers": 60, "num_key_value_heads": 16, "num_kv_shared_layers": 0,
+            "pad_token_id": 0, "rms_norm_eps": 1e-06,
+            "rope_parameters": {
+                "full_attention": {
+                    "partial_rotary_factor": 0.25, "rope_theta": 1000000.0,
+                    "rope_type": "proportional",
+                },
+                "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+            },
+            "sliding_window": 1024, "tie_word_embeddings": true, "top_k_experts": null,
+            "use_bidirectional_attention": "vision", "use_cache": true,
+            "use_double_wide_mlp": false, "vocab_size": 262144,
+            "vocab_size_per_layer_input": 262144,
+        })
+    }
+
+    /// The kind and reason of the 31B size's refusal of `document`, none if it parses.
+    fn large_refusal(document: &Value) -> Option<(io::ErrorKind, String)> {
+        let error = Size::<"31B">::parse(document).err()?;
+        Some((error.kind(), error.to_string()))
+    }
+
+    /// The 31B checkpoint's configuration parses as the 31B size, with five sliding layers to each
+    /// full one over its 60 layers.
+    #[test]
+    fn parses_the_published_31b_configuration() {
+        assert_eq!(large_refusal(&large_document()), None);
+        assert_eq!(<Size<"31B"> as Geometry>::LAYERS, 60);
+        let full = large::ORDER.iter().filter(|branch| **branch as usize == 1);
+        assert_eq!(full.count(), large::FULL);
+        assert_eq!(large::ORDER[5] as usize, 1);
+    }
+
+    /// Each size refuses the other's configuration.
+    #[test]
+    fn sizes_refuse_each_other() {
+        let (small, large) = (refusal(&large_document()), large_refusal(&document()));
+        for (refused, other) in [(small, "31B"), (large, "12B")] {
+            let (_, reason) = refused.unwrap_or_else(|| panic!("the {other} config was admitted"));
+            assert!(reason.contains("hidden_size"), "{reason}");
+        }
+    }
+
+    /// The 31B size refuses another head count of either group by its field.
+    #[test]
+    fn large_refuses_another_geometry_by_field() {
+        for (field, value, expected) in [
+            ("num_key_value_heads", 8, large::sliding::Heads::SIZE),
+            ("num_global_key_value_heads", 1, large::full::Heads::SIZE),
+            ("num_hidden_layers", 48, large::ORDER.len()),
+        ] {
+            let mut changed = large_document();
+            changed[field] = json!(value);
+            let reason = format!("{field}: found {value}, compiled {expected}");
+            assert_eq!(
+                large_refusal(&changed),
+                Some((io::ErrorKind::Unsupported, reason)),
+                "{field}"
+            );
+        }
     }
 
     /// The causal model admits the published configuration and its mixed-precision declaration;

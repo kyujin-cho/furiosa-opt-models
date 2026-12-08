@@ -246,7 +246,28 @@ pub mod geometry {
 pub(super) type HeadSlice<Rows, KvHeads> = KvSlots<Layout<Rows>::Lanes, KvHeads>;
 
 /// [`HeadSlice`] of the lanes `L` and the KV heads `K`.
-type KvSlots<L, K> = m![{ L } # 8, K # 8, 1 # 4];
+type KvSlots<L, K> = m![{ L } # 8, K # ({ Symbol<HeadSlots<K>> }), 1 # ({ Symbol<HeadSpare<K>> })];
+
+/// The KV head slots of a lane's 32 slices: eight, or every head of a wider attention.
+#[derive(Clone, Debug)]
+pub struct HeadSlots<K>(PhantomData<K>);
+
+impl<K: AxisName> AxisName for HeadSlots<K> {
+    const NAME: Ident = Ident::new("HeadSlots");
+    const SIZE: usize = if K::SIZE > 8 { K::SIZE } else { 8 };
+}
+
+/// The slices of a lane each KV head slot spans.
+#[derive(Clone, Debug)]
+pub struct HeadSpare<K>(PhantomData<K>);
+
+impl<K: AxisName> AxisName for HeadSpare<K> {
+    const NAME: Ident = Ident::new("HeadSpare");
+    const SIZE: usize = {
+        assert!(32 % HeadSlots::<K>::SIZE == 0);
+        32 / HeadSlots::<K>::SIZE
+    };
+}
 
 pub(super) type RowGroups<Rows, Group> = m![{ linear::Groups<Rows> }, Group];
 

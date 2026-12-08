@@ -265,6 +265,10 @@ trait Cut<A: decoder::Attention, C, T> {
         rows: Live<&Self::Rows, Self::Envelope>,
     );
 
+    /// Whether a slice's data memory holds too little of its weights at once for its whole front
+    /// to land under the layer before it: `land` then follows that layer's update.
+    const LATE: bool = false;
+
     /// Its front landed for the rows of `tile`.
     fn front(&self, device: &mut Device, tile: Live<(), Self::Envelope>) -> Self::Begun;
     fn land(
@@ -942,6 +946,18 @@ where
         let Self(layer, next) = *self;
         let tile = input.with(());
         let staged = layer.end(device, (output, &ahead), input, adapters);
+        if const { Q::LATE } {
+            let begun = next.front(device, tile);
+            let exchanging = layer.exchange(device, staged);
+            let updated = layer.update(device, exchanging, adapters);
+            let front = next.land(device, tile, begun);
+            let ahead = next.ahead(&mut *device, tile, ahead);
+            let rows = layer.finish(device, updated, adapters);
+            return (
+                next.start(device, call, front, rows, (stored, following), home),
+                ahead,
+            );
+        }
         let begun = next.front(device, tile);
         let exchanging = layer.exchange(device, staged);
         let front = next.land(device, tile, begun);

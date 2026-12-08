@@ -24,7 +24,11 @@ type HeadRows<Heads, Group, Head> = Live<
         bf16,
         Chip,
         m![1 # 2],
-        m![Rows % ({ Symbol<Lanes<Rows>> }) # 8, Heads # 8, 1 # 4],
+        m![
+            Rows % ({ Symbol<Lanes<Rows>> }) # 8,
+            Heads # ({ Symbol<furiosa_opt_models::ops::attention::HeadSlots<Heads>> }),
+            1 # ({ Symbol<furiosa_opt_models::ops::attention::HeadSpare<Heads>> })
+        ],
         m![{ m![Rows / ({ Symbol<Lanes<Rows>> }), Group] }, Head],
     >,
     Rows,

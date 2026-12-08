@@ -31,6 +31,9 @@ const STEP: usize = 64;
 /// The slices every row's scale reaches.
 type Every = m![256];
 
+/// The inputs of a row one feature slice holds: sixteen, or whole packets of a wider row.
+type Feature<In> = Symbol<normalization::Chunk<In>>;
+
 /// The rows' E4M3 codes in the slices of each contraction part of the `In` by `Out` tiling.
 type Codes<In, Out, Rows> = DmTensor<
     Code,
@@ -43,20 +46,29 @@ type Codes<In, Out, Rows> = DmTensor<
 /// The rows' E4M3 codes where the norm leaves the rows: sixteen inputs of each row a slice, both
 /// clusters holding every row.
 type Coded<In, Rows> =
-    DmTensor<Code, m![1], normalization::Cluster, FeatureSlices<In>, m![Rows, In % 16]>;
+    DmTensor<Code, m![1], normalization::Cluster, FeatureSlices<In>, m![Rows, In % ({ Feature<In> })]>;
 
 /// Codes moving from the feature slices to the slices of each part, `B` of the rows at a time: in
 /// HBM as the feature slices hold them, then in every block's slices of each part, a part's
 /// sixteen-input runs in turn. A batch is outermost in both, so a batch of a part is one run in
 /// HBM and one in each of its slices.
 struct Staging<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName> {
-    stored: HbmTensor<Code, m![1], m![Rows / B, In / 16, Rows % B, In % 16]>,
+    stored: HbmTensor<
+        Code,
+        m![1],
+        m![Rows / B, In / ({ Feature<In> }), Rows % B, In % ({ Feature<In> })],
+    >,
     landed: DmTensor<
         Code,
         m![1],
         Cluster<In, Out, Code>,
         ProjectionSlices<In, Out, Code>,
-        m![Rows / B, { Chunked<In, Out, Code> } / 16, Rows % B, In % 16],
+        m![
+            Rows / B,
+            { Chunked<In, Out, Code> } / ({ Feature<In> }),
+            Rows % B,
+            In % ({ Feature<In> })
+        ],
     >,
 }
 
@@ -71,8 +83,21 @@ pub struct Tokens<In: AxisName, Out: AxisName, Rows: AxisName> {
     scales: RowScales<In, Out, Rows>,
 }
 
-/// Half the envelope's rows: the rows one bank of the tensor registers holds.
-type Half<In, Out, Rows> = Batch<In, Out, Code, Rows>;
+/// Half the envelope's rows: the rows one bank of the tensor registers holds, which a batch of
+/// the contraction fits.
+#[derive(Clone, Debug)]
+pub struct Half<In, Out, Rows>(PhantomData<(In, Out, Rows)>);
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName> AxisName for Half<In, Out, Rows> {
+    const NAME: Ident = Ident::new("Half");
+    const SIZE: usize = {
+        assert!(
+            Rows::SIZE / 2 <= <Batch<In, Out, Code, Rows> as AxisName>::SIZE,
+            "a bank holds half the envelope"
+        );
+        Rows::SIZE / 2
+    };
+}
 
 /// The rows of an envelope, padding and all, in both banks of the tensor registers as the
 /// contraction of `In` inputs into `Out` outputs reads them, half the envelope a bank, beside each
@@ -86,8 +111,8 @@ pub struct TokenBanks<In: AxisName, Out: AxisName, Rows: AxisName> {
 /// A row's scale over sixteen inputs a feature slice, the feature slices reducing it among
 /// themselves, BF16 and four rows a packet.
 type Scales<In, Rows> = Quantization<
-    m![Rows, In % 16 / 8],
-    m![Rows, In % 16 / 4],
+    m![Rows, In % ({ Feature<In> }) / 8],
+    m![Rows, In % ({ Feature<In> }) / 4],
     In,
     m![Rows],
     Every,
@@ -263,12 +288,6 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out, Code> {
         device: &mut Device,
         input: &Spread<In, Rows>,
     ) -> (Coded<In, Rows>, RowScales<In, Out, Rows>) {
-        const {
-            assert!(
-                normalization::Chunk::<In>::SIZE == 16,
-                "a feature slice holds sixteen inputs of a row"
-            )
-        };
         let rows = input.view();
         let scales: DmTensor<bf16, m![1], normalization::Cluster, Every, m![Rows]> =
             Scales::<In, Rows>::scales(&mut device.main, rows.clone()).commit();
@@ -303,17 +322,33 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out, Code> {
         let coded = unsafe {
             coded
                 .view()
-                .reshape::<m![1], Cluster<In, Out, Code>, FeatureSlices<In>, m![Rows, In % 16]>()
+                .reshape::<
+                    m![1],
+                    Cluster<In, Out, Code>,
+                    FeatureSlices<In>,
+                    m![Rows, In % ({ Feature<In> })],
+                >()
         };
+        // A slice's own packets ride outer and the slices of a part inner, so the codes are
+        // written in input order through the view.
         device
             .sub
-            .begin(coded.tile::<m![Rows / B], 1, Batched<Rows, B, m![In % 16]>>(at))
-            .fetch::<m![Rows % B], m![In % 16]>()
+            .begin(coded.tile::<
+                m![Rows / B],
+                1,
+                Batched<Rows, B, m![In % ({ Feature<In> })]>,
+            >(at))
+            .fetch::<m![Rows % B, In % ({ Feature<In> }) / 16], m![In % 16]>()
             .switch::<ProjectionSlices<In, Out, Code>, m![
                 Rows % B,
-                { Chunked<In, Out, Code> } / 16
+                In % ({ Feature<In> }) / 16,
+                { Chunked<In, Out, Code> } / ({ Feature<In> })
             ]>(SwitchConfig::CustomBroadcast { ring_size: 256 })
-            .collect::<m![Rows % B, { Chunked<In, Out, Code> } / 16], m![In % 16 # 32]>()
+            .collect::<m![
+                Rows % B,
+                In % ({ Feature<In> }) / 16,
+                { Chunked<In, Out, Code> } / ({ Feature<In> })
+            ], m![In % 16 # 32]>()
             .commit_trim::<m![In % 16]>()
             .commit_view(
                 codes
@@ -503,23 +538,31 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName> Staging<In, Out, 
     fn land(&mut self, device: &mut Device, coded: &Coded<In, Rows>, at: usize) {
         coded
             .view()
-            .tile::<m![Rows / B], 1, Batched<Rows, B, m![In % 16]>>(at)
+            .tile::<m![Rows / B], 1, Batched<Rows, B, m![In % ({ Feature<In> })]>>(at)
             .to_hbm_view(
                 &mut device.tdma,
                 self.stored.view_mut().tile::<m![Rows / B], 1, m![
-                    Rows / B = 1 #{!} (Rows / B), In / 16, Rows % B, In % 16
+                    Rows / B = 1 #{!} (Rows / B),
+                    In / ({ Feature<In> }),
+                    Rows % B,
+                    In % ({ Feature<In> })
                 ]>(at),
             );
         self.stored
             .view()
-            .tile::<m![Rows / B], 1, m![Rows / B = 1 # (Rows / B), In / 16, Rows % B, In % 16]>(at)
+            .tile::<m![Rows / B], 1, m![
+                Rows / B = 1 # (Rows / B),
+                In / ({ Feature<In> }),
+                Rows % B,
+                In % ({ Feature<In> })
+            ]>(at)
             .to_dm_view(
                 &mut device.tdma,
                 self.landed.view_mut().tile::<m![Rows / B], 1, m![
                     Rows / B = 1 #{!} (Rows / B),
-                    { Chunked<In, Out, Code> } / 16,
+                    { Chunked<In, Out, Code> } / ({ Feature<In> }),
                     Rows % B,
-                    In % 16
+                    In % ({ Feature<In> })
                 ]>(at),
             );
     }
@@ -530,12 +573,20 @@ impl<In: AxisName, Out: AxisName, Rows: AxisName, B: AxisName> Staging<In, Out, 
             .main
             .begin(self.landed.view().tile::<m![Rows / B], 1, m![
                 Rows / B = 1 # (Rows / B),
-                { Chunked<In, Out, Code> } / 16,
+                { Chunked<In, Out, Code> } / ({ Feature<In> }),
                 Rows % B,
-                In % 16
+                In % ({ Feature<In> })
             ]>(at))
-            .fetch::<m![{ Chunked<In, Out, Code> } / 16, Rows % B], m![In % 16]>()
-            .collect::<m![{ Chunked<In, Out, Code> } / 16, Rows % B], m![In % 16 # 32]>()
+            .fetch::<m![
+                { Chunked<In, Out, Code> } / ({ Feature<In> }),
+                Rows % B,
+                In % ({ Feature<In> }) / 16
+            ], m![In % 16]>()
+            .collect::<m![
+                { Chunked<In, Out, Code> } / ({ Feature<In> }),
+                Rows % B,
+                In % ({ Feature<In> }) / 16
+            ], m![In % 16 # 32]>()
             .commit_trim::<m![In % 16]>()
             .commit_view(
                 codes

@@ -24,6 +24,7 @@ use crate::{Begin, Op};
 
 pub mod affine;
 mod decode;
+pub(crate) use decode::Deferred;
 pub(crate) mod experts;
 pub(crate) mod fp8;
 pub(crate) mod kernel;

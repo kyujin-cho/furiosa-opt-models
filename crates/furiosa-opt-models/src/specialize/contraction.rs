@@ -771,7 +771,9 @@ pub(crate) const fn tiling(
     let mut at = 0;
     while at < MEASURED.len() {
         let entry = &MEASURED[at];
-        if entry.input == input && entry.output == output {
+        // A slab of 8-bit codes contracts whole 64-code steps, which a listed part may not hold.
+        let stepped = bits != 8 || (input / entry.parts).is_multiple_of(64);
+        if entry.input == input && entry.output == output && stepped {
             return (
                 input / entry.parts,
                 output / (2 * entry.passes * entry.blocks),
@@ -814,18 +816,29 @@ const fn parted(
             passes += 1;
         }
         if bits == 8 && unit == SCALED {
-            let mut passes = 1;
-            while passes <= output / 8 {
-                if let Some((chunk, block, passes, routing)) =
-                    widest(input, output, passes, (unit, most), true)
-                {
-                    let (slices, active) = occupancy(input, output, (chunk, block, passes));
-                    if full(active, slices) {
-                        let (block, passes) = scaled(input, output, (chunk, block, passes));
-                        return Some(fitted(input, output, (chunk, block, passes, routing), bits));
+            // At most one slice in sixteen idle, else, for a width no such part count divides, one
+            // in eight.
+            let mut spare = 16;
+            while spare >= 8 {
+                let mut passes = 1;
+                while passes <= output / 8 {
+                    if let Some((chunk, block, passes, routing)) =
+                        widest(input, output, passes, (unit, most), true)
+                    {
+                        let (slices, active) = occupancy(input, output, (chunk, block, passes));
+                        if spare * active >= (spare - 1) * slices {
+                            let (block, passes) = scaled(input, output, (chunk, block, passes));
+                            return Some(fitted(
+                                input,
+                                output,
+                                (chunk, block, passes, routing),
+                                bits,
+                            ));
+                        }
                     }
+                    passes += 1;
                 }
-                passes += 1;
+                spare /= 2;
             }
         }
         if unit == 1 {
@@ -988,29 +1001,37 @@ const fn carved(
     }
     let (slices, _) = occupancy(input, output, (chunk, block, passes));
     let half = output / (2 * passes);
-    let mut best = (0, block);
-    let mut blocks = 1;
-    while blocks <= super::SLICES {
-        let mut top = 1;
-        while top <= if passes == 1 { super::SLICES - 1 } else { 1 } {
-            if half.is_multiple_of(blocks * top) {
-                let carved = half / (blocks * top);
-                let (filled, active) = occupancy(input, output, (chunk, carved, passes));
-                if whole(carved, feature)
-                    && legal(input, output, (chunk, carved, passes))
-                    && filled == slices
-                    && full(active, slices)
-                    && active > best.0
-                    && (bits >= 8 * BF16 || holds(chunk, carved, passes))
-                {
-                    best = (active, carved);
+    // At most one slice in sixteen idle, else, where no such carving is whole, one in eight.
+    let mut spare = 16;
+    while spare >= 8 {
+        let mut best = (0, block);
+        let mut blocks = 1;
+        while blocks <= super::SLICES {
+            let mut top = 1;
+            while top <= if passes == 1 { super::SLICES - 1 } else { 1 } {
+                if half.is_multiple_of(blocks * top) {
+                    let carved = half / (blocks * top);
+                    let (filled, active) = occupancy(input, output, (chunk, carved, passes));
+                    if whole(carved, feature)
+                        && legal(input, output, (chunk, carved, passes))
+                        && filled == slices
+                        && spare * active >= (spare - 1) * slices
+                        && active > best.0
+                        && (bits >= 8 * BF16 || holds(chunk, carved, passes))
+                    {
+                        best = (active, carved);
+                    }
                 }
+                top += 2;
             }
-            top += 2;
+            blocks *= 2;
         }
-        blocks *= 2;
+        if best.0 > 0 {
+            return best.1;
+        }
+        spare /= 2;
     }
-    best.1
+    block
 }
 
 /// Output rows each owner of a summed projection holds when a cluster's half of `output` outputs
@@ -1023,11 +1044,16 @@ pub(crate) const fn owned(output: usize, parts: usize, grain: usize) -> usize {
     let mut rows = even;
     while !whole(rows, grain) || !half.is_multiple_of(rows) {
         rows += 4;
-        if !full(half / rows, seats) {
+        // At most one owner in sixteen idle, or for a width no such share divides, one in eight.
+        if 8 * (half / rows) < 7 * seats {
             return even;
         }
     }
-    rows
+    if full(half / rows, seats) || !whole(even, grain) {
+        rows
+    } else {
+        even
+    }
 }
 
 /// Whether `block` outputs are a whole number of feature chunks of `feature` outputs or divide one.

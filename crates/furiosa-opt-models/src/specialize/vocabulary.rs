@@ -19,6 +19,14 @@ const PAGE: usize = 32 * 1024;
 /// resident per-vocabulary vectors and the staged rows.
 const WEIGHTS: usize = 9 * PAGE;
 
+/// Data memory two passes of BF16 weights may take where a slice contracts a wider chunk than
+/// [`WIDE`] features: a pass of the narrower budget would hold so few rows that a block takes more
+/// passes than the scratchpad holds loop state for.
+const WIDE_WEIGHTS: usize = 11 * PAGE;
+
+/// The widest chunk whose passes take the narrower budget.
+const WIDE: usize = 512;
+
 /// The most vocabulary rows a pass holds.
 pub(crate) const ROWS: usize = 264;
 
@@ -41,7 +49,8 @@ pub(crate) const fn chunk(hidden: usize) -> usize {
 /// The most rows a pass of a slice's `chunk` of features holds: two passes' weights fit their
 /// share of data memory.
 pub(crate) const fn rows(chunk: usize) -> usize {
-    let fit = WEIGHTS / (2 * chunk * 2);
+    let budget = if chunk > WIDE { WIDE_WEIGHTS } else { WEIGHTS };
+    let fit = budget / (2 * chunk * 2);
     if fit < ROWS { fit } else { ROWS }
 }
 
