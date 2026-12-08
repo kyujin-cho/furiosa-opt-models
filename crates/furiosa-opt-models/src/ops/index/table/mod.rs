@@ -341,6 +341,9 @@ pub(crate) struct Extents<R: AxisName, W: AxisName, Chips: M = Chip> {
     wrapped: Rows<R, i32, Chips>,
     /// Whether any row wraps.
     pub(crate) wraps: Value<Chips>,
+    /// Whether the rows read one history: every row's windows start at the same token of the
+    /// same table, so a window's blocks are the same for each of them.
+    pub(crate) shared: Value<Chips>,
 }
 
 impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
@@ -376,13 +379,28 @@ impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
-        let first: Rows<R, i32, Chips> = device
+        let below: Rows<R, i32, Chips> = device
             .main
             .begin(low.view())
             .fetch::<m![R], m![1 # 8]>()
             .collect::<m![R], m![1 # 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::SubFxp, 1)
+            .vector_clip(ClipBinaryOpI32::Max, 0)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let first: Rows<R, i32, Chips> = device
+            .main
+            .begin(below.view())
+            .fetch::<m![R], m![1 # 8]>()
+            .collect::<m![R], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            // The pair that holds the token before the lowest visible one, so the rows of a chunk
+            // that starts on a pair read the same windows: its last row's lowest visible token
+            // starts the next pair, and that row holds a whole pair past its ring instead.
             .vector_fxp(FxpBinaryOp::LogicRightShift, const { PAIR.ilog2() as i32 })
             .vector_fxp(FxpBinaryOp::LeftShift, const { PAIR.ilog2() as i32 })
             .vector_final()
@@ -450,6 +468,47 @@ impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
+        // The rows read one history where neither their first tokens nor their tables differ: the
+        // spread of each, its greatest less its least, is zero.
+        let extreme = |device: &mut Device, rows: &Rows<R, i32, Chips>, sign: i32| -> Packet<i32, Chips> {
+            device
+                .main
+                .begin(rows.view())
+                .fetch::<m![R], m![1 # 8]>()
+                .collect::<m![R], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::MulInt, sign)
+                .vector_narrow_trim::<m![1 # 4]>()
+                .vector_intra_slice_reduce::<R, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit()
+        };
+        // One register operand a pass.
+        let spread = extreme(device, &first, 1);
+        let lowest = extreme(device, &first, -1);
+        let lowest = scalar::register(device, &lowest);
+        let spread = scalar::map(device, &spread, |spread| {
+            spread.vector_fxp(FxpBinaryOp::AddFxp, &lowest)
+        });
+        let last = extreme(device, &logical.tables, 1);
+        let last = scalar::register(device, &last);
+        let spread = scalar::map(device, &spread, |spread| {
+            spread.vector_fxp(FxpBinaryOp::AddFxp, &last)
+        });
+        let least = extreme(device, &logical.tables, -1);
+        let least = scalar::register(device, &least);
+        let spread = scalar::map(device, &spread, |spread| {
+            spread.vector_fxp(FxpBinaryOp::AddFxp, &least)
+        });
+        let shared = scalar::map(device, &spread, |spread| {
+            spread
+                .vector_fxp(FxpBinaryOp::MulInt, -1)
+                .vector_fxp(FxpBinaryOp::AddFxp, 1)
+                .vector_clip(ClipBinaryOpI32::Max, 0)
+        });
         // The windows after the first that the longest span covers; a row with no span covers none.
         let rest: DmTensor<i32, Chips, Cluster, Slices, m![1 # 8]> = device
             .main
@@ -516,6 +575,7 @@ impl<R: AxisName, W: AxisName, Chips: M> Extents<R, W, Chips> {
             lower,
             wrapped,
             wraps: wraps.to_hbm(&mut device.tdma),
+            shared: shared.to_hbm(&mut device.tdma),
         }
     }
 }

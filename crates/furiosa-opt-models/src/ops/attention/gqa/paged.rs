@@ -152,7 +152,20 @@ pub struct Wrap<Rows: AxisName, Chips: M = Chip> {
 
 /// A [`Wrap`] with the times its tokens land, once if any row holds one, as a call's paging read
 /// it: the layers that attend over the call's pages read nothing more.
+///
+/// The count also carries whether the rows read one history, as twice that: see [`wrap_times`]
+/// and [`shared`].
 pub type Counted<Rows, Chips = Chip> = (Wrap<Rows, Chips>, usize);
+
+/// The times a counted wrap's tokens land.
+pub(crate) fn wrap_times(counted: usize) -> usize {
+    counted - 2 * (counted / 2)
+}
+
+/// Once if the rows of a counted wrap read one history, whose windows land once for every pass.
+pub(crate) fn shared(counted: usize) -> usize {
+    counted / 2
+}
 
 /// The tokens past the rows' last windows and the times they land: a launch's [`Wrap`] reads its
 /// flag where the attention starts, a paging's [`Counted`] holds what it read.

@@ -762,6 +762,8 @@ where
         // Only a history past its ring holds tokens to wrap; a group whose ring is its context
         // never does. The layers take the count read here.
         let times = extents.wraps.extent::<m![1]>();
+        // A full envelope whose rows read one history lands each window once for all its passes.
+        let shared = extents.shared.extent::<m![1]>() * (tiles.rows() / Rows::SIZE);
         for _ in 0..times {
             extents.wrap(
                 device,
@@ -808,7 +810,7 @@ where
                         counts,
                         any: extents.wraps,
                     },
-                    times,
+                    times + 2 * shared,
                 ),
             },
         }

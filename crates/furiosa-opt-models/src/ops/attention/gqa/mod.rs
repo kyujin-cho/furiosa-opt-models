@@ -530,7 +530,31 @@ pub(crate) trait Landed<Rows: AxisName, KvHeads: AxisName, Head: AxisName> {
     fn scales<G>(&self, device: &mut Device) -> Option<shard::Scales<G>>
     where
         G: shard::Partition<Chip = Chip, Cluster = Cluster<Rows>>;
+    /// Once if every row of the envelope reads the same history, so a window landed for one pass
+    /// serves the others; never where the history cannot tell.
+    fn shared(&self) -> usize {
+        0
+    }
 }
+
+/// What a paged history knows of its rows sharing it.
+pub(crate) trait Shares {
+    /// Once if every row reads the same history.
+    fn shared(&self) -> usize;
+}
+
+impl Shares for () {
+    fn shared(&self) -> usize {
+        0
+    }
+}
+
+impl<Rows: AxisName> Shares for (&Wrap<Rows>, usize) {
+    fn shared(&self) -> usize {
+        paged::shared(self.1)
+    }
+}
+
 
 /// The cells a window of `Count` row groups a slice on the head slots `Slot` of `Source`'s
 /// history lands in.
@@ -576,16 +600,24 @@ impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>
     landed_as_is!();
 }
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, W>
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, W: Shares>
     Landed<Rows, KvHeads, Head> for Paged<'_, Rows, KvHeads, Head, Windows, bf16, (), W>
 {
     landed_as_is!();
+
+    fn shared(&self) -> usize {
+        self.wrap.shared()
+    }
 }
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, W>
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, W: Shares>
     Landed<Rows, KvHeads, Head>
     for Paged<'_, Rows, KvHeads, Head, Windows, f8e4m3, cache::Landed, W>
 {
+    fn shared(&self) -> usize {
+        self.wrap.shared()
+    }
+
     type Element = f8e4m3;
     type Restored<Count: M, Slot: M> = InDm<Rows, KvHeads, Head, Count, bf16, Slot>;
 
@@ -1089,7 +1121,7 @@ impl<
         _: (Wraps, Live<(), Rows>),
     ) {
         let (wrap, times) = self.wrap;
-        for _ in 0..times {
+        for _ in 0..paged::wrap_times(times) {
             self.wraps(device, (&wrap.offsets, &wrap.counts), cells);
         }
     }
@@ -1127,7 +1159,7 @@ impl<
         type Counts<Rows, const N: usize> =
             HbmTensor<i32, Chip, m![{ TileRows<Rows, N> }, { Layout<Rows>::Lanes }]>;
         let (wrap, times) = self.wrap;
-        for _ in 0..times {
+        for _ in 0..paged::wrap_times(times) {
             // SAFETY: a tile's rows are consecutive rows of the offsets and of the counts, which
             // nothing writes while a step attends over them.
             let (offsets, counts): (Offsets<Rows, N>, Counts<Rows, N>) = unsafe {
@@ -2064,9 +2096,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 SliceRows<Rows, KvHeads, N>,
             >;
         // The bias goes first: a transfer issued after the gather may wait for it to finish.
-        let lands = |device: &mut Device,
-                     (at, pass): (usize, Pass<N>),
-                     landing: &mut Place<Rows, KvHeads, Head, Source, N>| {
+        let lands_bias = |device: &mut Device,
+                          (at, pass): (usize, Pass<N>),
+                          landing: &mut Place<Rows, KvHeads, Head, Source, N>| {
             if const { !Self::holds_bias::<Rows, Windows, Q, N>() } {
                 bias.view()
                     .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
@@ -2076,7 +2108,26 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     ]>(pass.tile)
                     .to_dm_view(&mut device.tdma, landing.bias.view_mut());
             }
+        };
+        let lands_cells = |device: &mut Device,
+                           (at, pass): (usize, Pass<N>),
+                           landing: &mut Place<Rows, KvHeads, Head, Source, N>| {
             crate::Module::forward(history, &mut *device, (), &mut landing.cells, (at, pass));
+        };
+        let lands = |device: &mut Device,
+                     (at, pass): (usize, Pass<N>),
+                     landing: &mut Place<Rows, KvHeads, Head, Source, N>| {
+            lands_bias(device, (at, pass), &mut *landing);
+            lands_cells(device, (at, pass), &mut *landing);
+        };
+        // Rows that read one history, over at most the two windows the passes' two places hold,
+        // land each window once: from the last tile, whose rows read the most of it, in the first
+        // pass. Each later pass lands only its rows' bias and their tokens past the ring, which
+        // take slots the pass before it wrote the same tokens into, or no row of its still reads.
+        let shares = if const { Windows::SIZE <= 2 && !Self::follows::<Rows, N>() } {
+            history.shared()
+        } else {
+            0
         };
         // A pass spreading its live row's windows lands them at once, bias first.
         let lands_spread =
@@ -2385,6 +2436,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 N,
             >| {
                 let pass = Pass::<N>::of(first + tile, live);
+                // Whether this pass lands its windows, and the tile whose rows' windows it lands.
+                let fresh = 1 - (shares * tile).min(1);
+                let source = Pass::<N>::of(first + tile + shares * (count - 1 - tile), live);
                 // The query rows go ahead of the first window, which would hold them back in the
                 // transfer queue, so they are spread while the window's landing is issued.
                 let projected = projects(device, pass);
@@ -2394,7 +2448,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         lands(device, (0, pass), even);
                     }
                 } else {
-                    lands(device, (0, pass), even);
+                    lands_bias(device, (0, pass), &mut *even);
+                    for _ in 0..fresh {
+                        lands_cells(device, (0, source), &mut *even);
+                    }
                 }
                 if const { B::UNDER } {
                     for _ in 0..1 - tile.min(1) {
@@ -2411,7 +2468,14 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     |device: &mut Device,
                      at,
                      landing: &mut Place<Rows, KvHeads, Head, Source, N>| {
-                        lands(device, (at, pass), landing)
+                        if const { Self::follows::<Rows, N>() } {
+                            lands(device, (at, pass), landing)
+                        } else {
+                            lands_bias(device, (at, pass), &mut *landing);
+                            for _ in 0..fresh {
+                                lands_cells(device, (at, source), &mut *landing);
+                            }
+                        }
                     };
                 let mut attend =
                     |device: &mut Device,
